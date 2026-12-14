@@ -46,7 +46,8 @@ Pass:
   `wow64cpu.dll`.
 - `tests/sse_suite.exe` output is byte-identical under `wow64x86.dll` and
   `wow64cpu.dll` (NaN, inf, denormal, DAZ/FTZ, four rounding modes, and
-  the LCG section). The current run is 6133 lines, 0 mismatches.
+  the LCG section, rsqrt/rcp, and an `fxsave` of MXCSR and `xmm0`).
+  The current run is 6303 lines, 0 mismatches.
 - `tests/sse_bench.exe` prints the same `ssebench <hex>` checksum
   (`94013791` on this host).
 - `tests/sha256_bench.exe` prints the same `crypt` line, and the second

@@ -311,6 +311,45 @@ static void random_tests(void)
     }
 }
 
+static void more_tests(void)
+{
+    int i;
+    for (i = 0; i < NFP; i++) {
+        __m128 a = _mm_set_ps(bits_f(fpat[(i + 1) % NFP]), bits_f(fpat[(i + 2) % NFP]),
+                              bits_f(fpat[(i + 3) % NFP]), bits_f(fpat[i]));
+        __m128 b = _mm_set_ps(1.f, -2.f, 0.5f, bits_f(fpat[(i + 4) % NFP]));
+        __m128d da = _mm_set_pd(bits_d(dpat[(i + 1) % NDP]), bits_d(dpat[i % NDP]));
+        __m128i vi = ivec(i);
+        __m128 r;
+        __m128d rd;
+        __m128i ri;
+        int m;
+        char lab[16];
+        lab[0] = 'm'; lab[1] = '0' + (i % 10); lab[2] = 0;
+        r = _mm_rsqrt_ps(a); lab[1] = 'r'; dump(lab, &r, 16);
+        r = _mm_rcp_ps(a); lab[1] = 'c'; dump(lab, &r, 16);
+        r = _mm_sqrt_ss(_mm_move_ss(a, b)); lab[1] = 's'; dump(lab, &r, 16);
+        rd = _mm_sqrt_pd(da); lab[1] = 'd'; dump(lab, &rd, 16);
+        rd = _mm_max_pd(da, _mm_set_pd(-1.0, 2.0)); lab[1] = 'x'; dump(lab, &rd, 16);
+        r = _mm_shuffle_ps(a, b, 0x1B); lab[1] = 'h'; dump(lab, &r, 16);
+        r = _mm_cvtepi32_ps(vi); lab[1] = 'v'; dump(lab, &r, 16);
+        ri = _mm_cvtps_epi32(a); lab[1] = 'i'; dump(lab, &ri, 16);
+        ri = _mm_sub_epi64(vi, ivec(i + 1)); lab[1] = 'q'; dump(lab, &ri, 16);
+        ri = _mm_packs_epi32(vi, ivec(i + 2)); lab[1] = 'k'; dump(lab, &ri, 16);
+        m = _mm_movemask_ps(a);
+        wr("msk "); hex2((unsigned)i); wr(" "); hex2((unsigned)m); wr("\n");
+        m = _mm_movemask_epi8(vi);
+        wr("pmk "); hex2((unsigned)i); wr(" "); hex8((unsigned)m); wr("\n");
+    }
+    {
+        __attribute__((aligned(16))) unsigned char fx[512];
+        __asm__ volatile("fxsave %0" : "=m"(fx) : : "memory");
+        dump("fxm", fx + 24, 4);   /* MXCSR */
+        dump("fxx", fx + 160, 16); /* XMM0 */
+        __asm__ volatile("fxrstor %0" : : "m"(fx) : "memory");
+    }
+}
+
 static void div0_test(void)
 {
     __m128 r = _mm_div_ps(_mm_set_ps(1, -1, 0, 1), _mm_set_ps(0, 0, 0, 2));
@@ -403,6 +442,7 @@ void __cdecl mainCRTStartup(void)
     cvt_tests();
     denorm_tests();
     random_tests();
+    more_tests();
     div0_test();
     wr("DONE\n");
     out = GetStdHandle(STD_OUTPUT_HANDLE);

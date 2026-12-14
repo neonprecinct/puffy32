@@ -99,6 +99,7 @@ Host: Linux x86_64, Wine 11.23 `--enable-archs=i386,x86_64`, llvm-mingw
 It runs packed and scalar float and double arithmetic, compares (including
 `comiss` / `ucomiss`), conversions under all four MXCSR rounding modes,
 integer SIMD (padd/psub/pmul/pcmp/pack/punpck/pand/pxor/pmovmskb/pshufd/shifts),
+`rsqrtps`/`rcpps`, `fxsave` of MXCSR and `xmm0`,
 NaNs, infinities, denormals, DAZ, FTZ, a divide-by-zero that sets MXCSR
 flags, and 48 rounds of a deterministic LCG that mixes those edge values
 into otherwise random bits. Output is hex, one result per line.
@@ -112,12 +113,12 @@ so `-mfpmath=sse` is actually in the loop.
 | --- | --- | --- |
 | `tests/hello.exe` | `hello from i386`, exit 0, 0.046 s | same text, 0.024 s |
 | `tests/bench.exe` (20e6 integer LCG) | `bench 27057501`, 1.29 s | same result, 0.048 s |
-| `tests/sse_suite.exe` | 6133 lines, exit 0, 0.098 s | 6133 lines, byte-identical, 0.027 s |
+| `tests/sse_suite.exe` | 6303 lines, exit 0, 0.098 s | 6303 lines, byte-identical, 0.027 s |
 | `tests/sse_bench.exe` (2e6 saxpy + paddd) | `ssebench 94013791`, 0.90 s | same checksum, 0.038 s |
 | `tests/sha256_bench.exe` | `crypt 46891de3 ba7816bf… 4abe0000`, 2.61 s | same line, 0.035 s |
 | `tests/msgbox.exe` | exit 255, `nodrv_CreateWindow` | same missing-driver error |
 
-Suite result: **6133 / 6133 lines matched, 0 mismatches.** SHA-256(`"abc"`)
+Suite result: **6303 / 6303 lines matched, 0 mismatches.** SHA-256(`"abc"`)
 is `ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad` on
 both backends, which is the published vector. Hello was re-run after the
 i386 half of Wine was rebuilt with `-msse2 -mfpmath=sse`, so ntdll itself
@@ -322,7 +323,7 @@ What a reviewer would raise:
   console hello is not that justification. The signal patch itself is
   small and does not affect 64-bit processes; that part is reviewable.
 - **SSE2 is implemented; later SIMD is not.** The 0F / 66 0F / F2 0F / F3 0F
-  maps for SSE and SSE2 are in `src/sse.c`, and a 6133-line suite matched
+  maps for SSE and SSE2 are in `src/sse.c`, and a 6303-line suite matched
   native wow64cpu with zero mismatches, including an LCG of random bits,
   NaNs, denormals, and rounding. Wine's i386 DLLs were rebuilt with
   `-msse2 -mfpmath=sse` and a console hello still runs. SSE3, SSSE3, SSE4,
