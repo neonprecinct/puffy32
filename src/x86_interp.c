@@ -1,8 +1,7 @@
 /*
  * Interpreter-only i386 core for the wow64x86 Wine CPU backend.
  *
- * Integer, string, a usable slice of x87, and the 0F opcodes a
- * -march=i686 -mno-sse compiler and Wine's own 32-bit ntdll emit.
+ * Integer, string, and a usable slice of x87. SSE and SSE2 are in sse.c.
  * Memory is the host address space. There is no code cache and nothing
  * is mapped writable and executable.
  *
@@ -762,8 +761,7 @@ static int do_fpu(struct x86cpu *cpu, uint32_t op, int addr16, int segov, uint32
             }
             break;
         case 0xDD:
-            if (reg == 2) return 0; /* fst st(i) already there if same; copy */
-            if (reg == 2) { cpu->fpu_st[st] = cpu->fpu_st[cpu->fpu_top]; return 0; }
+            if (reg == 2) { cpu->fpu_st[st] = cpu->fpu_st[cpu->fpu_top]; return 0; } /* fst st(i) */
             if (reg == 3) { cpu->fpu_st[st] = cpu->fpu_st[cpu->fpu_top]; fpu_pop(cpu); return 0; }
             if (reg == 4) return 0; /* fucom */
             if (reg == 5) { fpu_pop(cpu); return 0; } /* fucomp roughly */
@@ -935,17 +933,20 @@ static uint32_t bit_off(uint32_t base, int32_t bit, int n, uint32_t *addr_io)
     }
 }
 
-static int do_0f(struct x86cpu *cpu, int opsize_n, int addr16, int segov, int pref, uint32_t start)
+static int do_0f(struct x86cpu *cpu, int opsize_n, int addr16, int segov, int mand, uint32_t start)
 {
     uint32_t op = fetch8(cpu);
     struct ea ea;
     int reg, n = opsize_n;
     uint32_t v, count;
+    int sse;
 
-    if (pref == 3 && op == 0x1e) { /* endbr32: f3 0f 1e fb */
+    if (mand == X86_MAND_F3 && op == 0x1e) { /* endbr32: f3 0f 1e fb */
         if (*hp(cpu->eip) == 0xfb) fetch8(cpu);
         return 0;
     }
+    sse = x86_sse_0f(cpu, op, mand, addr16, segov, start);
+    if (sse) return sse < 0 ? -1 : 0;
     switch (op) {
     case 0x05: /* syscall */
     case 0x34: /* sysenter */
@@ -968,14 +969,16 @@ static int do_0f(struct x86cpu *cpu, int opsize_n, int addr16, int segov, int pr
         cpu->r[X86_EDX] = (uint32_t)(t >> 32);
         return 0;
     }
-    case 0xA2: { /* cpuid: i686, no SSE. Wine then stays on the integer paths. */
+    case 0xA2: { /* cpuid: i686 with SSE and SSE2, and nothing later. */
         uint32_t leaf = cpu->r[X86_EAX];
         uint32_t a = 0, b = 0, c = 0, d = 0;
         if (leaf == 0) {
             a = 2; b = 0x756e6547; d = 0x49656e69; c = 0x6c65746e; /* "GenuineIntel" */
         } else if (leaf == 1) {
             a = 0x00000681; /* family 6, model 8 */
-            d = (1u << 0) | (1u << 4) | (1u << 5) | (1u << 8) | (1u << 15); /* FPU TSC MSR CX8 CMOV */
+            /* FPU TSC MSR CX8 CMOV MMX FXSR SSE SSE2. No SSE3 (ecx bit 0). */
+            d = (1u << 0) | (1u << 4) | (1u << 5) | (1u << 8) | (1u << 15)
+                | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26);
             c = 0;
             b = 0;
         } else if (leaf == 0x80000000) {
@@ -1172,55 +1175,8 @@ static int do_0f(struct x86cpu *cpu, int opsize_n, int addr16, int segov, int pr
         else cpu->r[op & 7] = (x >> 24) | ((x >> 8) & 0xff00) | ((x << 8) & 0xff0000) | (x << 24);
         return 0;
     }
-    case 0xAE: /* fences, ldmxcsr, stmxcsr, fxsave as nop-ish */
-        reg = decode_modrm(cpu, addr16, segov, &ea);
-        if (reg == 2 && !ea.is_reg) { cpu->mxcsr = mem_read(ea.addr, 4); return 0; }
-        if (reg == 3 && !ea.is_reg) { mem_write(ea.addr, cpu->mxcsr, 4); return 0; }
-        if (reg >= 5 || ea.is_reg) return 0; /* lfence/mfence/sfence/clflush */
-        break;
     default:
         break;
-    }
-    /* SSE moves some compilers still emit despite -mno-sse (memset patterns). */
-    if (op == 0x10 || op == 0x11 || op == 0x28 || op == 0x29 || op == 0x6F || op == 0x7F ||
-        op == 0x6E || op == 0x7E || op == 0xEF || op == 0x57 || op == 0x56 || op == 0x54) {
-        reg = decode_modrm(cpu, addr16, segov, &ea);
-        if (op == 0xEF || op == 0x57) { /* pxor / xorps */
-            int i;
-            if (ea.is_reg) {
-                for (i = 0; i < 16; i++) cpu->xmm[reg][i] ^= cpu->xmm[ea.reg][i];
-            } else {
-                for (i = 0; i < 16; i++) cpu->xmm[reg][i] ^= hp(ea.addr)[i];
-            }
-            return 0;
-        }
-        if (op == 0x10 || op == 0x28 || op == 0x6F) {
-            if (ea.is_reg) memcpy(cpu->xmm[reg], cpu->xmm[ea.reg], 16);
-            else memcpy(cpu->xmm[reg], hp(ea.addr), 16);
-            return 0;
-        }
-        if (op == 0x11 || op == 0x29 || op == 0x7F) {
-            if (ea.is_reg) memcpy(cpu->xmm[ea.reg], cpu->xmm[reg], 16);
-            else memcpy(hp(ea.addr), cpu->xmm[reg], 16);
-            return 0;
-        }
-        if (op == 0x6E) { /* movd xmm, r/m32 */
-            memset(cpu->xmm[reg], 0, 16);
-            v = read_ea(cpu, &ea, 4);
-            memcpy(cpu->xmm[reg], &v, 4);
-            return 0;
-        }
-        if (op == 0x7E && pref != 3) { /* movd r/m32, xmm */
-            memcpy(&v, cpu->xmm[reg], 4);
-            write_ea(cpu, &ea, v, 4);
-            return 0;
-        }
-        if (op == 0x7E && pref == 3) { /* movq xmm, r/m64 with F3, or movq r/m64, xmm */
-            if (ea.is_reg) memcpy(cpu->xmm[reg], cpu->xmm[ea.reg], 8);
-            else memcpy(cpu->xmm[reg], hp(ea.addr), 8);
-            memset(cpu->xmm[reg] + 8, 0, 8);
-            return 0;
-        }
     }
     log_unimpl(cpu, start, "0f");
     return -1;
@@ -1234,7 +1190,7 @@ static int step(struct x86cpu *cpu)
     int addr16 = 0;
     int lock = 0;
     int rep = 0; /* 1 repe/rep, 2 repne */
-    int pref66 = 0;
+    int mand = X86_MAND_NONE; /* last of 66/F2/F3 */
     int npref = 0;
     uint32_t op, reg, v, imm;
     struct ea ea;
@@ -1258,11 +1214,11 @@ static int step(struct x86cpu *cpu)
         else if (b == 0x3E) segov = X86_DS;
         else if (b == 0x64) segov = X86_FS;
         else if (b == 0x65) segov = X86_GS;
-        else if (b == 0x66) { opsz = 2; pref66 = 1; }
+        else if (b == 0x66) { opsz = 2; mand = X86_MAND_66; }
         else if (b == 0x67) addr16 = 1;
         else if (b == 0xF0) lock = 1;
-        else if (b == 0xF2) rep = 2;
-        else if (b == 0xF3) rep = 1;
+        else if (b == 0xF2) { rep = 2; mand = X86_MAND_F2; }
+        else if (b == 0xF3) { rep = 1; mand = X86_MAND_F3; }
         else break;
         fetch8(cpu);
         if (++npref > 14) { log_unimpl(cpu, start, "prefix"); return -1; }
@@ -1271,7 +1227,7 @@ static int step(struct x86cpu *cpu)
     op = fetch8(cpu);
     n = opsz;
 
-    if (op == 0x0F) return do_0f(cpu, n, addr16, segov, rep, start);
+    if (op == 0x0F) return do_0f(cpu, n, addr16, segov, mand, start);
 
     if (op >= 0xD8 && op <= 0xDF) return do_fpu(cpu, op, addr16, segov, start);
 
@@ -1745,10 +1701,28 @@ static int step(struct x86cpu *cpu)
     default:
         break;
     }
-    (void)pref66;
     (void)lock;
     log_unimpl(cpu, start, "op");
     return -1;
+}
+
+uint32_t x86_fetch8(struct x86cpu *cpu) { return fetch8(cpu); }
+uint8_t *x86_guest_ptr(uint32_t addr) { return hp(addr); }
+uint32_t x86_mem_read(uint32_t addr, int n) { return mem_read(addr, n); }
+void x86_mem_write(uint32_t addr, uint32_t v, int n) { mem_write(addr, v, n); }
+uint32_t x86_read_ea(struct x86cpu *cpu, struct x86_ea *ea, int n) { return read_ea(cpu, (struct ea *)ea, n); }
+void x86_write_ea(struct x86cpu *cpu, struct x86_ea *ea, uint32_t v, int n) { write_ea(cpu, (struct ea *)ea, v, n); }
+void x86_unimpl(struct x86cpu *cpu, uint32_t start, const char *why) { log_unimpl(cpu, start, why); }
+
+int x86_decode_modrm(struct x86cpu *cpu, int addr16, int segov, struct x86_ea *out)
+{
+    struct ea ea;
+    int reg = decode_modrm(cpu, addr16, segov, &ea);
+    out->is_reg = ea.is_reg;
+    out->reg = ea.reg;
+    out->offset = ea.offset;
+    out->addr = ea.addr;
+    return reg;
 }
 
 int x86_run(struct x86cpu *cpu)

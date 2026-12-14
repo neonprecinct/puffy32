@@ -160,8 +160,7 @@ static void save_cpu(struct x86cpu *cpu, WOW64_CONTEXT *ctx)
     ctx->SegGs = cpu->seg[X86_GS];
     ctx->FloatSave.ControlWord = cpu->fpu_cw;
     ctx->FloatSave.StatusWord = cpu->fpu_sw;
-    memcpy(cpu->fxsave + 0xA0, cpu->xmm, sizeof(cpu->xmm));
-    *(uint32_t *)(cpu->fxsave + 0x18) = cpu->mxcsr;
+    x86_commit_fpstate(cpu);
     memcpy(ctx->ExtendedRegisters, cpu->fxsave, sizeof(cpu->fxsave));
 }
 
@@ -186,9 +185,7 @@ static void load_cpu(struct x86cpu *cpu, WOW64_CONTEXT *ctx)
     cpu->fpu_cw = ctx->FloatSave.ControlWord ? ctx->FloatSave.ControlWord : 0x037f;
     cpu->fpu_sw = ctx->FloatSave.StatusWord;
     memcpy(cpu->fxsave, ctx->ExtendedRegisters, sizeof(cpu->fxsave));
-    memcpy(cpu->xmm, cpu->fxsave + 0xA0, sizeof(cpu->xmm));
-    cpu->mxcsr = *(uint32_t *)(cpu->fxsave + 0x18);
-    if (!cpu->mxcsr) cpu->mxcsr = 0x1f80;
+    x86_apply_fpstate(cpu);
     refresh_fs(cpu);
 }
 
@@ -246,10 +243,11 @@ static int service(struct x86cpu *cpu, int kind)
         cpu->seg[X86_SS] = ctx->SegSs;
         cpu->seg[X86_GS] = ctx->SegGs;
         cpu->fpu_cw = ctx->FloatSave.ControlWord;
-        memcpy(cpu->fxsave, ctx->ExtendedRegisters, sizeof(cpu->fxsave));
-        memcpy(cpu->xmm, cpu->fxsave + 0xA0, sizeof(cpu->xmm));
         refresh_fs(cpu);
     }
+    /* XMM, MXCSR and x87 are in ExtendedRegisters across the syscall. */
+    memcpy(cpu->fxsave, ctx->ExtendedRegisters, sizeof(cpu->fxsave));
+    x86_apply_fpstate(cpu);
     cpu->r[X86_EAX] = result;
     ctx->Eax = result;
     return 0;
@@ -397,7 +395,11 @@ __declspec(dllexport) BOOLEAN WINAPI BTCpuIsProcessorFeaturePresent(UINT feature
     /* Report the CPU the interpreter actually implements, not the host. */
     switch (feature) {
     case PF_COMPARE_EXCHANGE_DOUBLE:
+    case PF_MMX_INSTRUCTIONS_AVAILABLE:
+    case PF_XMMI_INSTRUCTIONS_AVAILABLE:
     case PF_RDTSC_INSTRUCTION_AVAILABLE:
+    case PF_XMMI64_INSTRUCTIONS_AVAILABLE:
+    case PF_SSE_DAZ_MODE_AVAILABLE:
         return TRUE;
     default:
         return FALSE;
@@ -410,7 +412,7 @@ __declspec(dllexport) void WINAPI BTCpuUpdateProcessorInformation(SYSTEM_CPU_INF
     info->ProcessorArchitecture = PROCESSOR_ARCHITECTURE_INTEL;
     info->ProcessorLevel = 6;
     info->ProcessorRevision = 0x0801;
-    info->ProcessorFeatureBits = 0x11; /* FPU | CX8-ish; no SSE bits */
+    info->ProcessorFeatureBits = (1u << 0) | (1u << 8) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26);
 }
 
 __declspec(dllexport) void WINAPI BTCpuFlushInstructionCache2(const void *addr, SIZE_T size)

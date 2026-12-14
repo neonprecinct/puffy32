@@ -29,9 +29,12 @@ backend (`BTCpuProcessInit`, `BTCpuThreadInit`, `BTCpuSimulate`,
 `BTCpuResetToConsistentState`, `BTCpuIsProcessorFeaturePresent`,
 `__wine_get_unix_opcode`, and the `BTCpuNotify*` / flush / term hooks).
 
-The guest is a straight interpreter in `src/x86_interp.c`. Syscalls and
-Wine Unix calls are the same transition Box64's wowbox64 uses, checked
-against Wine's own `wow64cpu`:
+The guest is a straight interpreter. Integer and x87 opcodes are in
+`src/x86_interp.c`. SSE and SSE2 are in `src/sse.c`. Each SSE instruction
+is decoded and then executed once on the host SSE2 unit, with the guest
+MXCSR (rounding, DAZ, FTZ, exception masks) installed around that one
+operation. No guest bytes are copied into an executable page. Syscalls
+and Wine Unix calls follow the same transition as Wine's own `wow64cpu`:
 
 - `BTCpuGetBopCode` returns a readable `int $0x2e; ret` in the DLL (below 4GB).
   The bytes are data. The host CPU never executes them.
@@ -44,8 +47,13 @@ against Wine's own `wow64cpu`:
 - `%fs` is the 32-bit TEB at `NtCurrentTeb() + WowTebOffset` (byte offset
   `0x180c` in Wine's `TEB64`). No `fs32_sel` is loaded.
 - `WOW64_CPUFLAGS_SOFTWARE` is set so wow64 creates the cross-process work list.
-- CPUID leaf 1 reports an i686 with FPU, TSC, CX8, and CMOV, and without
-  MMX/SSE. `BTCpuIsProcessorFeaturePresent` matches that.
+- CPUID leaf 1 reports an i686 with FPU, TSC, MSR, CX8, CMOV, MMX, FXSR,
+  SSE, and SSE2. It does not report SSE3 or later. `BTCpuIsProcessorFeaturePresent`
+  matches that (`PF_XMMI_INSTRUCTIONS_AVAILABLE`, `PF_XMMI64_INSTRUCTIONS_AVAILABLE`,
+  `PF_MMX_INSTRUCTIONS_AVAILABLE`, `PF_SSE_DAZ_MODE_AVAILABLE`).
+- XMM, MXCSR, and the x87 image are written into `WOW64_CONTEXT.ExtendedRegisters`
+  in FXSAVE layout on every syscall (`x86_commit_fpstate` / `x86_apply_fpstate`),
+  and `fxsave` / `fxrstor` use the same image.
 
 There is no JIT and no writable-and-executable mapping. The DLL is linked
 `NXCOMPAT`, image base `0x6f000000`, large-address-aware cleared, dynamic
@@ -82,42 +90,65 @@ upstreamability question below.
 
 ## What ran
 
-Host: Linux x86_64, Wine 11.23 built `--enable-archs=i386,x86_64` with
-`i386_CFLAGS=-march=i686 -mno-sse -mno-sse2 -mfpmath=387 -fno-tree-vectorize`,
-llvm-mingw 20261202. Prefix `~/wine-native`. Registry default value
-`wow64x86.dll`. Three runs of each timing.
+Host: Linux x86_64, Wine 11.23 `--enable-archs=i386,x86_64`, llvm-mingw
+20261202. Prefix `~/wine-native`. The i386 PE side was rebuilt with
+`-march=i686 -msse2 -mfpmath=sse` (no `-mno-sse`). Registry value
+`wow64x86.dll` unless a row says `wow64cpu`.
+
+`tests/sse_suite.exe` is a 32-bit program compiled `-msse2 -mfpmath=sse`.
+It runs packed and scalar float and double arithmetic, compares (including
+`comiss` / `ucomiss`), conversions under all four MXCSR rounding modes,
+integer SIMD (padd/psub/pmul/pcmp/pack/punpck/pand/pxor/pmovmskb/pshufd/shifts),
+NaNs, infinities, denormals, DAZ, FTZ, a divide-by-zero that sets MXCSR
+flags, and 48 rounds of a deterministic LCG that mixes those edge values
+into otherwise random bits. Output is hex, one result per line.
+
+`tests/sha256_bench.exe` is compiled the same way. It computes Adler-32
+(the RFC 1950 checksum zlib uses) over 256KB, SHA-256 of `"abc"` (the NIST
+vector), SHA-256 of that buffer eight times, and a scalar float reduction
+so `-mfpmath=sse` is actually in the loop.
 
 | Program | wow64x86 | wow64cpu |
 | --- | --- | --- |
-| `tests/hello.exe` (console WriteFile) | prints `hello from i386`, exit 0, ~0.048 s | same text, exit 0, ~0.025 s |
-| `tests/bench.exe` (20,000,000 LCG steps) | `bench 27057501`, ~1.43 s | `bench 27057501`, ~0.048 s |
-| `tests/msgbox.exe` | exit 255, dialog template parsed, then `nodrv_CreateWindow` | exit 255, same missing-driver error |
+| `tests/hello.exe` | `hello from i386`, exit 0, 0.046 s | same text, 0.024 s |
+| `tests/bench.exe` (20e6 integer LCG) | `bench 27057501`, 1.29 s | same result, 0.048 s |
+| `tests/sse_suite.exe` | 6133 lines, exit 0, 0.098 s | 6133 lines, byte-identical, 0.027 s |
+| `tests/sse_bench.exe` (2e6 saxpy + paddd) | `ssebench 94013791`, 0.90 s | same checksum, 0.038 s |
+| `tests/sha256_bench.exe` | `crypt 46891de3 ba7816bf… 4abe0000`, 2.61 s | same line, 0.035 s |
+| `tests/msgbox.exe` | exit 255, `nodrv_CreateWindow` | same missing-driver error |
 
-Subtracting the hello startup from the benchmark leaves about 1.38 s of
-guest loop under the interpreter and about 0.024 s under wow64cpu, roughly
-**60×** for this integer loop. Startup of the tiny console program is about
-2× (0.048 s vs 0.025 s) because most of that is Wine, not the guest.
+Suite result: **6133 / 6133 lines matched, 0 mismatches.** SHA-256(`"abc"`)
+is `ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad` on
+both backends, which is the published vector. Hello was re-run after the
+i386 half of Wine was rebuilt with `-msse2 -mfpmath=sse`, so ntdll itself
+is executing SSE2 under the interpreter.
 
-`tests/msgbox.exe` is not a displayed window. This Wine was configured
-`--without-x`, and both backends die the same way: user32 parses the
-message-box dialog, then `nodrv_CreateWindow` reports that the graphics
-driver is missing. A window on a Wine build that has a real display driver
-was not tested.
+Wall-clock is three runs on a quiet machine, Wine startup included. Hello
+is about **2×** (0.046 s vs 0.024 s). The integer loop is about **27×**
+(1.29 s vs 0.048 s), about **50×** after subtracting that hello. The SSE2
+saxpy is about **24×** (0.90 s vs 0.038 s), about **60×** on the loop
+alone. Adler-32 plus SHA-256 is about **75×** (2.61 s vs 0.035 s). The
+hash is integer code, so every guest instruction is decoded; the saxpy
+loop is a handful of SSE opcodes that each run as one host SSE operation.
 
-`tests/sse_probe.c` executes `addps %xmm0, %xmm0` and the interpreter stops.
-(`xorps` is implemented; `addps` is not.)
-CPUID does not advertise SSE, and the i386 half of Wine has to be built
-without it. A default clang i686 target (SSE2 on) will not get through
-ntdll.
+`tests/msgbox.exe` still does not display a window. This Wine was configured
+`--without-x`, and both backends fail the same way after user32 parses the
+dialog. A real display was not tested.
 
 ## What does not work
 
-- SSE, SSE2, AVX, and most MMX. The process logs `unimpl` and
-  `NtTerminateProcess`s.
-- x87 is a `double` stack plus the control/memory forms ntdll and a
-  `-mfpmath=387` compiler actually hit (fld/fst/fild/fist, fadd/fsub/fmul/fdiv,
-  fldcw/fnstcw, fninit, fld1/fldz). It is not 80-bit, and many transcendental
-  and transcendental-adjacent opcodes are still `unimpl`.
+- SSE3 and later (`haddps`, `movddup`, `pshufb`, AES-NI, AVX). Those stop
+  with `unimpl` and the process exits 1.
+- x87 arithmetic still runs in 64-bit `double`, not an 80-bit register file.
+  `fxsave` / `fxrstor` convert those doubles through the host x87 unit, so
+  ordinary values round-trip, but 80-bit temporaries and instructions such
+  as `fsin`, `fprem`, `fyl2x`, and `f2xm1` are not implemented. MMX is a
+  separate `mm0`–`mm7` file; it is not aliased with the x87 stack the way
+  the hardware aliases them.
+- An unmasked MXCSR exception sets the sticky flag and then stops the
+  interpreter. It does not enter the 32-bit exception dispatcher with a
+  precise guest EIP. Masked exceptions (the usual `0x1F80` default) return
+  the hardware result and the sticky flags, which is what the suite checks.
 - Guest exception delivery reports the context last written at a syscall,
   not the faulting guest EIP, when the fault is a host access inside the
   interpreter. Guard-page growth still works: Wine's signal handler restarts
@@ -134,8 +165,10 @@ ntdll.
 ```sh
 # llvm-mingw UCRT Linux tarball, unpacked so that bin/x86_64-w64-mingw32-clang exists
 LLVM_MINGW=/path/to/llvm-mingw ./build.sh
-cc -O2 -Wall -Wextra -Werror -o /tmp/host_test tests/host_test.c src/x86_interp.c
+cc -O2 -Wall -Wextra -Werror -o /tmp/host_test tests/host_test.c src/x86_interp.c src/sse.c
 /tmp/host_test
+cc -O2 -Wall -Wextra -o /tmp/sse_host tests/sse_host.c src/x86_interp.c src/sse.c -lm
+/tmp/sse_host
 ```
 
 `build.sh` links `wow64x86.dll` with lld and then clears
@@ -147,7 +180,7 @@ the same flags:
 
 ```sh
 mkdir build && cd build
-export i386_CFLAGS="-g -O2 -march=i686 -mno-sse -mno-sse2 -mfpmath=387 -fno-tree-vectorize"
+export i386_CFLAGS="-g -O2 -march=i686 -msse2 -mfpmath=sse"
 ../configure --enable-archs=i386,x86_64 --disable-tests --prefix=$HOME/wine-install
 make -j"$(nproc)"
 make install
@@ -205,7 +238,7 @@ the interpreter to run:
 ```
 CONFIGURE_ARGS = --enable-archs=i386,x86_64 --with-mingw
 CONFIGURE_ENV += i386_CC="${WRKDIR}/bin/clang-pe" \
-    i386_CFLAGS="-g -O2 -march=i686 -mno-sse -mno-sse2 -mfpmath=387 -fno-tree-vectorize"
+    i386_CFLAGS="-g -O2 -march=i686 -msse2 -mfpmath=sse"
 ```
 
 `files/clang-pe` is already a thin wrapper around base clang plus the PE
@@ -268,9 +301,10 @@ and the wine port as it stands (`PERMIT_PACKAGE=Yes`, LGPLv2.1+, base clang,
 **Verdict: a reviewer would not take this into `emulators/wine` as it is.**
 The shape that is even worth sending is a separate small port for the DLL
 plus the signal patch above. That package would still sit until the
-interpreter can run a real 32-bit program the maintainer cares about, with
-SSE handled honestly, and with someone who will keep the interpreter in
-sync with Wine's `BTCpu*` set.
+interpreter can run a real 32-bit program the maintainer cares about.
+SSE and SSE2 now match native wow64cpu on the suite below; what is left
+is SSE3+, 80-bit x87, precise guest faults, and someone who will keep the
+`BTCpu*` exports in sync with Wine.
 
 What a reviewer would raise:
 
@@ -287,19 +321,22 @@ What a reviewer would raise:
   in the build. It is justified only if 32-bit programs actually run. A
   console hello is not that justification. The signal patch itself is
   small and does not affect 64-bit processes; that part is reviewable.
-- **SSE.** The interpreter is wrong for a default i686 clang, which emits
-  SSE2. Forcing `-mno-sse` on Wine's i386 DLLs is a local workaround, and
-  it does not help a third-party 32-bit EXE that was built with SSE2
-  (almost all of them). Until SSE2 is implemented, or the port states a
-  hard "no SSE2 binaries" limit, this cannot replace wow64cpu for the
-  programs people want (installers, old games, 32-bit audio plugins).
-- **Performance.** About 60× on a 20-million-iteration integer loop against
-  native wow64cpu on this machine. A JIT would close that and would also
-  need `wxallowed` and a W^X design (write the page, then `mprotect` to
-  executable, never write-and-execute). The ports tree has accepted JITs
-  in other emulators with `wxallowed`. It should not accept one that is
-  half-finished and folded into Wine. An interpreter that is this slow
-  will be judged on whether the programs are usable at all.
+- **SSE2 is implemented; later SIMD is not.** The 0F / 66 0F / F2 0F / F3 0F
+  maps for SSE and SSE2 are in `src/sse.c`, and a 6133-line suite matched
+  native wow64cpu with zero mismatches, including an LCG of random bits,
+  NaNs, denormals, and rounding. Wine's i386 DLLs were rebuilt with
+  `-msse2 -mfpmath=sse` and a console hello still runs. SSE3, SSSE3, SSE4,
+  and AVX are still refusals. A lot of 32-bit Windows software from the
+  last decade uses those. x87 is still a 64-bit stack, and MMX is not
+  aliased with it.
+- **Performance.** Against native wow64cpu on this machine: hello about
+  2×, a 20-million-step integer loop about 27× wall-clock (about 50×
+  after startup), a 2-million-element SSE2 saxpy about 24× (about 60×
+  on the loop), Adler-32 plus SHA-256 about 75×. A JIT would close that
+  and would also need `wxallowed`. This tree does not generate code. The
+  ports tree has accepted JITs in other emulators. It should not get one
+  folded into Wine. An interpreter at this speed will be judged on whether
+  real programs are usable.
 - **`%gs` and `%fs`.** The port's gs emulation is for the *64-bit* TEB,
   inside ntdll unix, because OpenBSD will not let userland set `%gs`.
   This DLL calls `NtCurrentTeb()` like every other 64-bit PE DLL, so it
@@ -313,8 +350,8 @@ What a reviewer would raise:
 - **License and bundling.** ISC for this tree, LGPLv2.1+ for Wine. No
   bundled copy of a library that is already a port. Box64's MIT license
   would have been acceptable; its size and its dynarec would not. Do not
-  vendor Box64 to "finish SSE" without splitting an interpreter-only
-  library and deleting the code generator.
+  vendor Box64 to fill the remaining SSE3 and x87 gaps without splitting
+  an interpreter-only library and deleting the code generator.
 - **W^X and security.** The DLL requests no extra `wxallowed`. It does not
   change 64-bit behaviour when the registry still says `wow64cpu.dll`.
   The BOP page is read-only data in the image, not an RWX thunk. The
@@ -326,10 +363,10 @@ What a reviewer would raise:
 
 What would have to change before a send to ports@:
 
-1. SSE2 (at least) so normal MinGW and MSVC 32-bit binaries run, and so
-   Wine's i386 DLLs can be built with the compiler's default.
-2. A precise guest context on host faults, and a test that an exception
-   in the guest is delivered to 32-bit ntdll.
+1. SSE3/SSSE3 at least, and an 80-bit x87 file that is aliased with MMX,
+   so typical MSVC binaries do not stop on the first uncommon opcode.
+2. A precise guest context on host faults, including unmasked MXCSR
+   exceptions, delivered to 32-bit ntdll.
 3. One real program the maintainer can try: a small installer or a known
    32-bit GUI app, on OpenBSD -current, with the display driver the wine
    port already uses. Document the speed honestly.

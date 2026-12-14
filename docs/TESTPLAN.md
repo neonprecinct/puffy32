@@ -9,15 +9,16 @@ the test weaker. Nothing here was run on OpenBSD.
 1. Unpack llvm-mingw (a UCRT Linux tarball from the llvm-mingw releases).
 2. `LLVM_MINGW=/path/to/llvm-mingw ./build.sh`
 3. Build upstream Wine 11.23 with `--enable-archs=i386,x86_64` and
-   `i386_CFLAGS` including `-march=i686 -mno-sse -mno-sse2 -mfpmath=387`.
-   The i386 PE DLLs must not contain SSE. This interpreter reports no SSE
-   in CPUID and stops on an SSE opcode.
+   `i386_CFLAGS` including `-march=i686 -msse2 -mfpmath=sse`. The i386
+   PE DLLs may contain SSE2. CPUID advertises SSE and SSE2 and not SSE3.
 
 ## Host checks, before Wine
 
 ```
-cc -O2 -Wall -Wextra -Werror -o /tmp/host_test tests/host_test.c src/x86_interp.c
+cc -O2 -Wall -Wextra -Werror -o /tmp/host_test tests/host_test.c src/x86_interp.c src/sse.c
 /tmp/host_test
+cc -O2 -Wall -Wextra -o /tmp/sse_host tests/sse_host.c src/x86_interp.c src/sse.c -lm
+/tmp/sse_host
 ```
 
 Covers add/cmp/jcc, call/ret, memory operands, shifts, `rep movsb`,
@@ -43,15 +44,22 @@ Pass:
 - `tests/hello.exe` prints `hello from i386` and exits 0.
 - `tests/bench.exe` prints the same `bench <hex>` value as under
   `wow64cpu.dll`.
+- `tests/sse_suite.exe` output is byte-identical under `wow64x86.dll` and
+  `wow64cpu.dll` (NaN, inf, denormal, DAZ/FTZ, four rounding modes, and
+  the LCG section). The current run is 6133 lines, 0 mismatches.
+- `tests/sse_bench.exe` prints the same `ssebench <hex>` checksum
+  (`94013791` on this host).
+- `tests/sha256_bench.exe` prints the same `crypt` line, and the second
+  field is SHA-256(`"abc"`) =
+  `ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad`.
 - DLL load address is below 4GB (`0x6f000000` unless that base is taken).
 - `llvm-readobj --file-headers` shows `ImageBase: 0x6F000000` and file
   characteristics without `IMAGE_FILE_LARGE_ADDRESS_AWARE` (`0x0020`).
 
 Fail / expected stop:
 
-- `tests/sse_probe.c` (one `addps`) stops the process. DbgPrint reports
-  `unimpl`. `xorps` is implemented and is not this probe. Build it without
-  `-mno-sse`.
+- SSE3 such as `haddps` stops the process (`unimpl`, exit 1). SSE2
+  `addps` is implemented and is not a failure probe.
 - `tests/msgbox.exe` reaches Wine's dialog template parser and then fails
   in the same way as `wow64cpu` when Wine was built `--without-x`
   (`nodrv_CreateWindow`, graphics driver missing). A real window needs a

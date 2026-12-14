@@ -46,6 +46,7 @@ struct x86cpu {
     uint16_t fpu_tw;
     uint8_t  fpu_top;
     double   fpu_st[8];
+    uint64_t mm[8];          /* MMX; not aliased with the x87 stack */
     uint32_t mxcsr;
     uint8_t  xmm[8][16];
     uint8_t  fxsave[512];
@@ -58,7 +59,36 @@ struct x86cpu {
     void   (*emit)(struct x86cpu *cpu, const char *msg);
 };
 
+struct x86_ea {
+    int is_reg;
+    int reg;
+    uint32_t offset;
+    uint32_t addr;
+};
+
+/* mand: 0 none, 1 prefix 66, 2 prefix F2, 3 prefix F3. Last one wins. */
+#define X86_MAND_NONE 0
+#define X86_MAND_66   1
+#define X86_MAND_F2   2
+#define X86_MAND_F3   3
+
 void x86_reset(struct x86cpu *cpu);
 int  x86_run(struct x86cpu *cpu);
+
+uint32_t x86_fetch8(struct x86cpu *cpu);
+uint8_t *x86_guest_ptr(uint32_t addr);
+uint32_t x86_mem_read(uint32_t addr, int n);
+void     x86_mem_write(uint32_t addr, uint32_t v, int n);
+int      x86_decode_modrm(struct x86cpu *cpu, int addr16, int segov, struct x86_ea *ea);
+uint32_t x86_read_ea(struct x86cpu *cpu, struct x86_ea *ea, int n);
+void     x86_write_ea(struct x86cpu *cpu, struct x86_ea *ea, uint32_t v, int n);
+void     x86_unimpl(struct x86cpu *cpu, uint32_t start, const char *why);
+
+/* SSE/SSE2. Returns 1 if this 0F opcode belongs to those maps. */
+int x86_sse_0f(struct x86cpu *cpu, unsigned op, int mand, int addr16, int segov, uint32_t start);
+
+/* Publish or reload XMM, MXCSR and x87 into cpu->fxsave (FXSAVE layout). */
+void x86_commit_fpstate(struct x86cpu *cpu);
+void x86_apply_fpstate(struct x86cpu *cpu);
 
 #endif

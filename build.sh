@@ -16,7 +16,8 @@ fi
 
 CC64=$BIN/x86_64-w64-mingw32-clang
 CC32=$BIN/i686-w64-mingw32-clang
-I386_FLAGS="-march=i686 -mno-sse -mno-sse2 -mfpmath=387 -fno-tree-vectorize -O2"
+I386_FLAGS="-march=i686 -msse2 -mfpmath=sse -O2"
+I386_NOSSE="-march=i686 -mno-sse -mno-sse2 -mfpmath=387 -O2"
 
 "$CC64" -O2 -Wall -Wextra -shared -nostartfiles \
     -Wl,--image-base,0x6f000000 \
@@ -24,7 +25,7 @@ I386_FLAGS="-march=i686 -mno-sse -mno-sse2 -mfpmath=387 -fno-tree-vectorize -O2"
     -Wl,--disable-dynamicbase \
     -Wl,-entry,DllMainCRTStartup \
     -o "$ROOT/wow64x86.dll" \
-    "$ROOT/src/wow64x86.c" "$ROOT/src/x86_interp.c" \
+    "$ROOT/src/wow64x86.c" "$ROOT/src/x86_interp.c" "$ROOT/src/sse.c" \
     -lntdll
 
 # lld's mingw driver has no --disable-large-address-aware. Clear the PE bit
@@ -49,10 +50,16 @@ open(p, "wb").write(data)
 print("file characteristics %#x, dll characteristics %#x" % (chars, dc))
 PY
 
-"$CC32" $I386_FLAGS -nostartfiles -Wl,-entry,_mainCRTStartup -mconsole \
+"$CC32" $I386_NOSSE -nostartfiles -Wl,-entry,_mainCRTStartup -mconsole \
     -o "$ROOT/tests/hello.exe" "$ROOT/tests/hello.c" -lkernel32
-"$CC32" $I386_FLAGS -nostartfiles -Wl,-entry,_mainCRTStartup -mconsole \
+"$CC32" $I386_NOSSE -nostartfiles -Wl,-entry,_mainCRTStartup -mconsole \
     -o "$ROOT/tests/bench.exe" "$ROOT/tests/bench.c" -lkernel32
+"$CC32" $I386_FLAGS -nostartfiles -Wl,-entry,_mainCRTStartup -mconsole \
+    -o "$ROOT/tests/sse_suite.exe" "$ROOT/tests/sse_suite.c" -lkernel32
+"$CC32" $I386_FLAGS -nostartfiles -Wl,-entry,_mainCRTStartup -mconsole \
+    -o "$ROOT/tests/sse_bench.exe" "$ROOT/tests/sse_bench.c" -lkernel32
+"$CC32" $I386_FLAGS -nostartfiles -Wl,-entry,_mainCRTStartup -mconsole \
+    -o "$ROOT/tests/sha256_bench.exe" "$ROOT/tests/sha256_bench.c" -lkernel32
 "$CC32" $I386_FLAGS -nostartfiles -Wl,-entry,_mainCRTStartup -mwindows \
     -o "$ROOT/tests/msgbox.exe" "$ROOT/tests/msgbox.c" -lkernel32 -luser32
 
