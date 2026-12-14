@@ -30,11 +30,16 @@ backend (`BTCpuProcessInit`, `BTCpuThreadInit`, `BTCpuSimulate`,
 `__wine_get_unix_opcode`, and the `BTCpuNotify*` / flush / term hooks).
 
 The guest is a straight interpreter. Integer and x87 opcodes are in
-`src/x86_interp.c`. SSE and SSE2 are in `src/sse.c`. Each SSE instruction
-is decoded and then executed once on the host SSE2 unit, with the guest
-MXCSR (rounding, DAZ, FTZ, exception masks) installed around that one
-operation. No guest bytes are copied into an executable page. Syscalls
-and Wine Unix calls follow the same transition as Wine's own `wow64cpu`:
+`src/x86_interp.c`. SSE and SSE2 are in `src/sse.c`. Hot instructions are
+decoded once into operand structs in `src/x86_fast.c` and replayed from
+that cache. The cache is data: handler tags and operands, never host
+machine code, and nothing is mapped writable and executable. A store into
+a page that holds a cached block drops that page, and the Wine
+`BTCpuNotifyMemory*` / flush hooks do the same. Arithmetic flags are
+filled in only when a later instruction reads them. The guest MXCSR stays
+installed across a run of SSE ops and is flushed on `stmxcsr`, `fxsave`,
+a syscall, or return to Wine. Syscalls and Wine Unix calls follow the
+same transition as Wine's own `wow64cpu`:
 
 - `BTCpuGetBopCode` returns a readable `int $0x2e; ret` in the DLL (below 4GB).
   The bytes are data. The host CPU never executes them.
@@ -109,28 +114,39 @@ into otherwise random bits. Output is hex, one result per line.
 vector), SHA-256 of that buffer eight times, and a scalar float reduction
 so `-mfpmath=sse` is actually in the loop.
 
-| Program | wow64x86 | wow64cpu |
-| --- | --- | --- |
-| `tests/hello.exe` | `hello from i386`, exit 0, 0.046 s | same text, 0.024 s |
-| `tests/bench.exe` (20e6 integer LCG) | `bench 27057501`, 1.29 s | same result, 0.048 s |
-| `tests/sse_suite.exe` | 6303 lines, exit 0, 0.098 s | 6303 lines, byte-identical, 0.027 s |
-| `tests/sse_bench.exe` (2e6 saxpy + paddd) | `ssebench 94013791`, 0.90 s | same checksum, 0.038 s |
-| `tests/sha256_bench.exe` | `crypt 46891de3 ba7816bf… 4abe0000`, 2.61 s | same line, 0.035 s |
-| `tests/msgbox.exe` | exit 255, `nodrv_CreateWindow` | same missing-driver error |
+`tests/branch_bench.c` is a jump-table and conditional loop (clang turned
+the indirect calls into `jmp [disp+reg*4]`). `tests/lz_bench.c` is a small
+LZ77 compressor with a hash chain, expanded and checked against the
+original, four passes over 64KB. It is the shape of deflate, not zlib's
+own source.
 
-Suite result: **6303 / 6303 lines matched, 0 mismatches.** SHA-256(`"abc"`)
-is `ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad` on
-both backends, which is the published vector. Hello was re-run after the
-i386 half of Wine was rebuilt with `-msse2 -mfpmath=sse`, so ntdll itself
-is executing SSE2 under the interpreter.
+| Program | before | after | wow64cpu |
+| --- | --- | --- | --- |
+| `tests/bench.exe` (20e6 integer LCG) | 1.29 s | 0.46 s | 0.050 s |
+| `tests/sse_bench.exe` (vector saxpy + paddd) | 0.91 s | 0.58 s | 0.042 s |
+| `tests/branch_bench.exe` | 0.87 s | 0.65 s | 0.034 s |
+| `tests/sha256_bench.exe` | 2.61 s | 2.32 s | 0.037 s |
+| `tests/lz_bench.exe` | 0.42 s | 0.31 s | 0.028 s |
 
-Wall-clock is three runs on a quiet machine, Wine startup included. Hello
-is about **2×** (0.046 s vs 0.024 s). The integer loop is about **27×**
-(1.29 s vs 0.048 s), about **50×** after subtracting that hello. The SSE2
-saxpy is about **24×** (0.90 s vs 0.038 s), about **60×** on the loop
-alone. Adler-32 plus SHA-256 is about **75×** (2.61 s vs 0.035 s). The
-hash is integer code, so every guest instruction is decoded; the saxpy
-loop is a handful of SSE opcodes that each run as one host SSE operation.
+Every after-run printed the same result as native: `bench 27057501`,
+`ssebench 94013791`, `branch e73f9900 00000001`, the NIST SHA-256 of
+`"abc"`, and `lz 00020020`. The 6303-line SSE suite was re-run after the
+cache and still matched native with **0 mismatches**.
+
+Wall-clock includes Wine startup. The integer loop went from about 26×
+native to about **9×**. The SSE bench went from about 24× to about **14×**.
+The jump-table loop went from about 28× to about **19×**. SHA-256 went
+from about 79× to about **63×**. The LZ77 loop went from about 15× to
+about **11×**. The cache is one process-wide table, **7.3 MB**
+(`x86_cache_bytes()` is 7634944: 8192 decoded blocks plus a 4KB-page map).
+
+What the profile actually rewarded: the LCG is five specialized ops
+(`imul`, `add`, `inc`, `cmp [esp]`, `jb`) whose flag results are mostly
+dead, and the SSE loop is `movups` / `addps` / `movdqu` / `paddd` with
+MXCSR left alone between them. SHA-256 is still dominated by instructions
+that miss the fast forms. `-O3` made the integer bench slower (0.68 s vs
+0.46 s at `-O2`) and did not move the SSE bench, so the DLL stays at
+`-O2`. LTO is not enabled.
 
 `tests/msgbox.exe` still does not display a window. This Wine was configured
 `--without-x`, and both backends fail the same way after user32 parses the
@@ -154,6 +170,8 @@ dialog. A real display was not tested.
   not the faulting guest EIP, when the fault is a host access inside the
   interpreter. Guard-page growth still works: Wine's signal handler restarts
   the host load/store after committing the page.
+- The decoded-block cache is process-wide and not locked. Two wow64
+  threads decoding the same slot at once is untested.
 - No test covered an installer, a GUI program on a real display, Direct3D,
   or more than one guest thread doing real work. Callbacks and
   `WOW64_CPURESERVED_FLAG_RESET_STATE` are implemented the way wow64cpu and
@@ -166,9 +184,12 @@ dialog. A real display was not tested.
 ```sh
 # llvm-mingw UCRT Linux tarball, unpacked so that bin/x86_64-w64-mingw32-clang exists
 LLVM_MINGW=/path/to/llvm-mingw ./build.sh
-cc -O2 -Wall -Wextra -Werror -o /tmp/host_test tests/host_test.c src/x86_interp.c src/sse.c
+cc -O2 -Wall -Wextra -Werror -c -o /tmp/xi.o src/x86_interp.c
+cc -O2 -Wall -Wextra -Werror -c -o /tmp/xf.o src/x86_fast.c
+cc -O2 -Wall -Wextra -Werror -c -o /tmp/ss.o src/sse.c
+cc -O2 -Wall -Wextra -Werror -o /tmp/host_test tests/host_test.c /tmp/xi.o /tmp/xf.o /tmp/ss.o
 /tmp/host_test
-cc -O2 -Wall -Wextra -o /tmp/sse_host tests/sse_host.c src/x86_interp.c src/sse.c -lm
+cc -O2 -Wall -Wextra -o /tmp/sse_host tests/sse_host.c /tmp/xi.o /tmp/xf.o /tmp/ss.o -lm
 /tmp/sse_host
 ```
 
@@ -257,7 +278,7 @@ clang --target=x86_64-windows -fuse-ld=lld \
     -Wl,--image-base,0x6f000000 \
     -Wl,--nxcompat -Wl,--disable-dynamicbase \
     -Wl,-entry,DllMainCRTStartup \
-    -o wow64x86.dll src/wow64x86.c src/x86_interp.c -lntdll
+    -o wow64x86.dll src/wow64x86.c src/x86_interp.c src/x86_fast.c src/sse.c -lntdll
 ```
 
 Then clear `IMAGE_FILE_LARGE_ADDRESS_AWARE` the way `build.sh` does. Point
@@ -330,14 +351,16 @@ What a reviewer would raise:
   and AVX are still refusals. A lot of 32-bit Windows software from the
   last decade uses those. x87 is still a 64-bit stack, and MMX is not
   aliased with it.
-- **Performance.** Against native wow64cpu on this machine: hello about
-  2×, a 20-million-step integer loop about 27× wall-clock (about 50×
-  after startup), a 2-million-element SSE2 saxpy about 24× (about 60×
-  on the loop), Adler-32 plus SHA-256 about 75×. A JIT would close that
-  and would also need `wxallowed`. This tree does not generate code. The
-  ports tree has accepted JITs in other emulators. It should not get one
-  folded into Wine. An interpreter at this speed will be judged on whether
-  real programs are usable.
+- **Performance.** A decoded-block cache (data only, 7.3 MB) cut the
+  integer LCG from about 26× native to about 9×, and the SSE bench from
+  about 24× to about 14×. SHA-256 is still about 63× and a jump-table
+  loop about 19×. That is the gain from not decoding the hot ops twice
+  and from not swapping MXCSR on every SSE instruction. It is not in
+  the range of wow64cpu. A JIT would close the rest and would also need
+  `wxallowed`. This tree does not generate code. The ports tree has
+  accepted JITs in other emulators. It should not get one folded into
+  Wine. An interpreter at this speed will be judged on whether real
+  programs are usable.
 - **`%gs` and `%fs`.** The port's gs emulation is for the *64-bit* TEB,
   inside ntdll unix, because OpenBSD will not let userland set `%gs`.
   This DLL calls `NtCurrentTeb()` like every other 64-bit PE DLL, so it

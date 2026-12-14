@@ -15,9 +15,12 @@ the test weaker. Nothing here was run on OpenBSD.
 ## Host checks, before Wine
 
 ```
-cc -O2 -Wall -Wextra -Werror -o /tmp/host_test tests/host_test.c src/x86_interp.c src/sse.c
+cc -O2 -Wall -Wextra -Werror -c -o /tmp/xi.o src/x86_interp.c
+cc -O2 -Wall -Wextra -Werror -c -o /tmp/xf.o src/x86_fast.c
+cc -O2 -Wall -Wextra -Werror -c -o /tmp/ss.o src/sse.c
+cc -O2 -Wall -Wextra -Werror -o /tmp/host_test tests/host_test.c /tmp/xi.o /tmp/xf.o /tmp/ss.o
 /tmp/host_test
-cc -O2 -Wall -Wextra -o /tmp/sse_host tests/sse_host.c src/x86_interp.c src/sse.c -lm
+cc -O2 -Wall -Wextra -o /tmp/sse_host tests/sse_host.c /tmp/xi.o /tmp/xf.o /tmp/ss.o -lm
 /tmp/sse_host
 ```
 
@@ -53,6 +56,8 @@ Pass:
 - `tests/sha256_bench.exe` prints the same `crypt` line, and the second
   field is SHA-256(`"abc"`) =
   `ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad`.
+- `tests/branch_bench.exe` and `tests/lz_bench.exe` print the same line
+  as under `wow64cpu.dll`.
 - DLL load address is below 4GB (`0x6f000000` unless that base is taken).
 - `llvm-readobj --file-headers` shows `ImageBase: 0x6F000000` and file
   characteristics without `IMAGE_FILE_LARGE_ADDRESS_AWARE` (`0x0020`).

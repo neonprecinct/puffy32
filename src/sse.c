@@ -32,25 +32,55 @@ static int gp(struct x86cpu *cpu, uint32_t start, const char *why)
     return -1;
 }
 
+/* Leave the guest control word installed across a run of SSE ops.
+ * LDMXCSR is serializing; doing it on every instruction dominated the
+ * saxpy loop. Sticky flags stay in the hardware register until a flush
+ * (stmxcsr, fxsave, a syscall, or the interpreter returning to Wine). */
+void x86_mxcsr_capture(struct x86cpu *cpu)
+{
+    if (cpu->host_mxcsr_valid) return;
+    cpu->host_mxcsr = _mm_getcsr();
+    cpu->host_mxcsr_valid = 1;
+}
+
+void x86_mxcsr_arm(struct x86cpu *cpu)
+{
+    uint32_t ctrl = cpu->mxcsr & (MXCSR_DAZ | MXCSR_RCFTZ);
+    x86_mxcsr_capture(cpu);
+    if (cpu->mxcsr_live && cpu->mxcsr_ctrl == ctrl) return;
+    if (cpu->mxcsr_live) {
+        uint32_t after = _mm_getcsr();
+        cpu->mxcsr |= after & MXCSR_FLAGS;
+    }
+    _mm_setcsr((cpu->mxcsr & (MXCSR_DAZ | MXCSR_RCFTZ | MXCSR_FLAGS)) | MXCSR_MASKS);
+    cpu->mxcsr_ctrl = ctrl;
+    cpu->mxcsr_live = 1;
+}
+
+void x86_mxcsr_flush(struct x86cpu *cpu)
+{
+    uint32_t after, neu, masks;
+    if (!cpu->mxcsr_live) return;
+    after = _mm_getcsr();
+    neu = after & MXCSR_FLAGS;
+    masks = (cpu->mxcsr >> 7) & MXCSR_FLAGS;
+    cpu->mxcsr |= neu;
+    if (cpu->host_mxcsr_valid) _mm_setcsr(cpu->host_mxcsr);
+    cpu->mxcsr_live = 0;
+    if (neu & ~masks) gp(cpu, cpu->eip, "mxcsr");
+}
+
 static uint32_t mxcsr_begin(struct x86cpu *cpu)
 {
-    uint32_t saved = _mm_getcsr();
-    uint32_t guest = cpu->mxcsr;
-    /* Keep rounding, FTZ and DAZ. Mask every exception so the host does
-     * not raise SIGFPE; sticky flags are merged back afterwards. */
-    uint32_t host = (guest & (MXCSR_DAZ | MXCSR_RCFTZ)) | MXCSR_MASKS;
-    _mm_setcsr(host);
-    return saved;
+    x86_mxcsr_arm(cpu);
+    return 0;
 }
 
 static int mxcsr_end(struct x86cpu *cpu, uint32_t saved, uint32_t start)
 {
-    uint32_t after = _mm_getcsr();
-    uint32_t neu = after & MXCSR_FLAGS;
-    uint32_t masks = (cpu->mxcsr >> 7) & MXCSR_FLAGS;
-    cpu->mxcsr |= neu;
-    _mm_setcsr(saved);
-    if (neu & ~masks) return gp(cpu, start, "mxcsr");
+    (void)cpu;
+    (void)saved;
+    (void)start;
     return 0;
 }
 
@@ -600,7 +630,7 @@ static int do_fp(struct x86cpu *cpu, unsigned op, int mand, struct x86_ea *ea, i
         if (mxcsr_end(cpu, saved, start)) return -1;
         return 1;
     }
-    _mm_setcsr(saved);
+    (void)saved;
     return rc;
 }
 
@@ -911,8 +941,8 @@ static int do_cvt(struct x86cpu *cpu, unsigned op, int mand, struct x86_ea *ea, 
         if (mxcsr_end(cpu, saved, start)) return -1;
         return 1;
     }
-    if (rc < 0) { _mm_setcsr(saved); return -1; }
-    _mm_setcsr(saved);
+    (void)saved;
+    if (rc < 0) return -1;
     return 0;
 }
 
@@ -1125,6 +1155,7 @@ static void d_to_ld(double in, uint8_t out[10])
 void x86_commit_fpstate(struct x86cpu *cpu)
 {
     uint8_t *f = cpu->fxsave;
+    x86_mxcsr_flush(cpu);
     uint16_t sw;
     uint8_t tags = 0;
     int i;
@@ -1147,6 +1178,7 @@ void x86_commit_fpstate(struct x86cpu *cpu)
 void x86_apply_fpstate(struct x86cpu *cpu)
 {
     const uint8_t *f = cpu->fxsave;
+    x86_mxcsr_flush(cpu);
     uint16_t sw = 0;
     uint8_t tags;
     int i;
@@ -1165,11 +1197,16 @@ void x86_apply_fpstate(struct x86cpu *cpu)
     }
     memcpy(&cpu->mxcsr, f + 24, 4);
     if ((cpu->mxcsr & MXCSR_MASKS) == 0) cpu->mxcsr = 0x1F80;
+    cpu->mxcsr_live = 0;
     memcpy(cpu->xmm, f + 160, 128);
 }
 
 static int do_ae(struct x86cpu *cpu, int reg, struct x86_ea *ea, uint32_t start)
 {
+    /* stmxcsr / ldmxcsr / fxsave must observe sticky flags before they
+     * read or replace MXCSR. */
+    x86_mxcsr_flush(cpu);
+    if (cpu->stop) return -1;
     if (ea->is_reg) {
         if (reg == 5 || reg == 6 || reg == 7) return 1; /* lfence/mfence/sfence */
         return 0;
@@ -1278,4 +1315,32 @@ int x86_sse_0f(struct x86cpu *cpu, unsigned op, int mand, int addr16, int segov,
     default:
         return 0;
     }
+}
+
+void x86_sse_addps(struct x86cpu *cpu, int dst, int src_mem, int src, uint32_t addr)
+{
+    __m128 b;
+    x86_mxcsr_arm(cpu);
+    if (src_mem) memcpy(&b, x86_guest_ptr(addr), 16);
+    else b = xmm_ps(cpu, src);
+    set_xmm_ps(cpu, dst, _mm_add_ps(xmm_ps(cpu, dst), b));
+}
+
+void x86_sse_movups_ld(struct x86cpu *cpu, int dst, uint32_t addr)
+{
+    __m128 v;
+    memcpy(&v, x86_guest_ptr(addr), 16);
+    set_xmm_ps(cpu, dst, v);
+}
+
+void x86_sse_movdqu_ld(struct x86cpu *cpu, int dst, uint32_t addr)
+{
+    __m128i v;
+    memcpy(&v, x86_guest_ptr(addr), 16);
+    set_xmm_pi(cpu, dst, v);
+}
+
+void x86_sse_paddd(struct x86cpu *cpu, int dst, int src)
+{
+    set_xmm_pi(cpu, dst, _mm_add_epi32(xmm_pi(cpu, dst), xmm_pi(cpu, src)));
 }

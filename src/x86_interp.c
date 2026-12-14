@@ -9,6 +9,7 @@
  */
 
 #include "x86.h"
+#include "x86_internal.h"
 
 #include <string.h>
 
@@ -79,6 +80,7 @@ static uint32_t mem_read(uint32_t addr, int n)
 static void mem_write(uint32_t addr, uint32_t v, int n)
 {
     memcpy(hp(addr), &v, (size_t)n);
+    x86_note_store(addr, (uint32_t)n);
 }
 
 static uint32_t fetch8(struct x86cpu *cpu)
@@ -137,8 +139,9 @@ static void set_af(struct x86cpu *cpu, uint32_t a, uint32_t b, uint32_t r)
     else cpu->eflags &= ~X86_AF;
 }
 
-static void flags_add(struct x86cpu *cpu, uint32_t a, uint32_t b, uint32_t r, int n)
+void flags_add(struct x86cpu *cpu, uint32_t a, uint32_t b, uint32_t r, int n)
 {
+    cpu->flag_pend = 0;
     uint32_t m = mask_of(n);
     uint32_t s = sign_of(n);
     a &= m; b &= m; r &= m;
@@ -150,8 +153,9 @@ static void flags_add(struct x86cpu *cpu, uint32_t a, uint32_t b, uint32_t r, in
     set_szp(cpu, r, n);
 }
 
-static void flags_sub(struct x86cpu *cpu, uint32_t a, uint32_t b, uint32_t r, int n)
+void flags_sub(struct x86cpu *cpu, uint32_t a, uint32_t b, uint32_t r, int n)
 {
+    cpu->flag_pend = 0;
     uint32_t m = mask_of(n);
     uint32_t s = sign_of(n);
     a &= m; b &= m; r &= m;
@@ -163,8 +167,9 @@ static void flags_sub(struct x86cpu *cpu, uint32_t a, uint32_t b, uint32_t r, in
     set_szp(cpu, r, n);
 }
 
-static void flags_logic(struct x86cpu *cpu, uint32_t r, int n)
+void flags_logic(struct x86cpu *cpu, uint32_t r, int n)
 {
+    cpu->flag_pend = 0;
     cpu->eflags &= ~(X86_CF | X86_OF);
     cpu->eflags &= ~X86_AF;
     set_szp(cpu, r, n);
@@ -183,14 +188,14 @@ static void set8(struct x86cpu *cpu, int reg, uint32_t v)
     else cpu->r[reg - 4] = (cpu->r[reg - 4] & ~0xff00u) | (v << 8);
 }
 
-static uint32_t getr(struct x86cpu *cpu, int reg, int n)
+uint32_t getr(struct x86cpu *cpu, int reg, int n)
 {
     if (n == 1) return get8(cpu, reg);
     if (n == 2) return cpu->r[reg] & 0xffff;
     return cpu->r[reg];
 }
 
-static void setr(struct x86cpu *cpu, int reg, uint32_t v, int n)
+void setr(struct x86cpu *cpu, int reg, uint32_t v, int n)
 {
     if (n == 1) set8(cpu, reg, v);
     else if (n == 2) cpu->r[reg] = (cpu->r[reg] & ~0xffffu) | (v & 0xffff);
@@ -289,20 +294,20 @@ static void write_ea(struct x86cpu *cpu, struct ea *ea, uint32_t v, int n)
     else mem_write(ea->addr, v, n);
 }
 
-static void push_bytes(struct x86cpu *cpu, uint32_t v, int n)
+void push_bytes(struct x86cpu *cpu, uint32_t v, int n)
 {
     cpu->r[X86_ESP] -= (uint32_t)n;
     mem_write(cpu->r[X86_ESP], v, n);
 }
 
-static uint32_t pop_bytes(struct x86cpu *cpu, int n)
+uint32_t pop_bytes(struct x86cpu *cpu, int n)
 {
     uint32_t v = mem_read(cpu->r[X86_ESP], n);
     cpu->r[X86_ESP] += (uint32_t)n;
     return v;
 }
 
-static int cond(struct x86cpu *cpu, int cc)
+int cond(struct x86cpu *cpu, int cc)
 {
     int cf = (cpu->eflags & X86_CF) != 0;
     int zf = (cpu->eflags & X86_ZF) != 0;
@@ -493,6 +498,18 @@ static void shift_once(struct x86cpu *cpu, uint32_t *v, int op, int n, int count
     *v = r;
 }
 
+static void do_shift(struct x86cpu *cpu, struct ea *ea, int op, int n, uint32_t count);
+
+void x86_shift_reg(struct x86cpu *cpu, int reg, int op, int n, uint32_t count)
+{
+    struct ea ea;
+    ea.is_reg = 1;
+    ea.reg = reg;
+    ea.offset = 0;
+    ea.addr = 0;
+    do_shift(cpu, &ea, op, n, count);
+}
+
 static void do_shift(struct x86cpu *cpu, struct ea *ea, int op, int n, uint32_t count)
 {
     uint32_t v = read_ea(cpu, ea, n);
@@ -557,8 +574,9 @@ static void do_shift(struct x86cpu *cpu, struct ea *ea, int op, int n, uint32_t 
     }
 }
 
-static void mul_flags(struct x86cpu *cpu, int overflow)
+void mul_flags(struct x86cpu *cpu, int overflow)
 {
+    cpu->flag_pend = 0;
     if (overflow) cpu->eflags |= X86_CF | X86_OF;
     else cpu->eflags &= ~(X86_CF | X86_OF);
 }
@@ -1182,9 +1200,10 @@ static int do_0f(struct x86cpu *cpu, int opsize_n, int addr16, int segov, int ma
     return -1;
 }
 
-static int step(struct x86cpu *cpu)
+int x86_step(struct x86cpu *cpu)
 {
     uint32_t start = cpu->eip;
+    x86_flags_commit(cpu);
     int segov = -1;
     int opsz = 4;
     int addr16 = 0;
@@ -1198,10 +1217,12 @@ static int step(struct x86cpu *cpu)
     int n;
 
     if (cpu->eip == cpu->bop && cpu->bop) {
+        x86_mxcsr_flush(cpu);
         if (!cpu->service) { cpu->stop = X86_RUN_STOP; return -1; }
         return cpu->service(cpu, 0);
     }
     if (cpu->eip == cpu->unx && cpu->unx) {
+        x86_mxcsr_flush(cpu);
         if (!cpu->service) { cpu->stop = X86_RUN_STOP; return -1; }
         return cpu->service(cpu, 1);
     }
@@ -1725,28 +1746,3 @@ int x86_decode_modrm(struct x86cpu *cpu, int addr16, int segov, struct x86_ea *o
     return reg;
 }
 
-int x86_run(struct x86cpu *cpu)
-{
-    cpu->stop = X86_RUN_OK;
-    while (cpu->stop == X86_RUN_OK) {
-        if (cpu->trace) {
-            char buf[48];
-            char *p = buf;
-            const char *s = "t ";
-            int i;
-            while (*s) *p++ = *s++;
-            for (i = 7; i >= 0; i--) *p++ = "0123456789abcdef"[(cpu->eip >> (i * 4)) & 0xf];
-            *p++ = ' ';
-            hex_byte(p, *hp(cpu->eip));
-            p += 2;
-            *p++ = '\n';
-            *p = 0;
-            emit(cpu, buf);
-            if (cpu->trace > 0) cpu->trace--;
-        }
-        cpu->icount++;
-        if (step(cpu) < 0 && cpu->stop == X86_RUN_OK)
-            cpu->stop = X86_RUN_UNIMPL;
-    }
-    return cpu->stop;
-}

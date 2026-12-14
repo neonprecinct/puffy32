@@ -53,6 +53,16 @@ struct x86cpu {
     uint64_t icount;
     int      trace;
     int      stop;
+    /* Lazy arithmetic flags. 0 = eflags is current. 1 add, 2 sub, 3 logic. */
+    uint8_t  flag_pend;
+    uint8_t  flag_n;
+    uint32_t flag_a, flag_b, flag_r;
+    /* Host MXCSR captured at run start. mxcsr_live means the CPU still
+     * holds the guest control word from the last SSE op. */
+    uint32_t host_mxcsr;
+    uint32_t mxcsr_ctrl;
+    uint8_t  host_mxcsr_valid;
+    uint8_t  mxcsr_live;
     /* Service hook: kind 0 = NT syscall, kind 1 = Unix call.
      * Updates eip/esp/eax. Returns 0 to keep running. */
     int    (*service)(struct x86cpu *cpu, int kind);
@@ -90,5 +100,12 @@ int x86_sse_0f(struct x86cpu *cpu, unsigned op, int mand, int addr16, int segov,
 /* Publish or reload XMM, MXCSR and x87 into cpu->fxsave (FXSAVE layout). */
 void x86_commit_fpstate(struct x86cpu *cpu);
 void x86_apply_fpstate(struct x86cpu *cpu);
+
+/* Drop decoded blocks that cover [addr, addr+len). A zero length drops every block. */
+void x86_invalidate(uint32_t addr, uint32_t len);
+void x86_note_store(uint32_t addr, uint32_t len);
+/* Bytes of the process-wide decoded-block cache, including its page map. */
+uint32_t x86_cache_bytes(void);
+void x86_cache_counts(uint32_t out[4]);
 
 #endif

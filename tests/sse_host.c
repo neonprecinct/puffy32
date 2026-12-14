@@ -37,6 +37,7 @@ static void run(struct x86cpu *cpu, void *mem, uint32_t base, const uint8_t *cod
     uint8_t hlt = 0xF4;
     memcpy((uint8_t *)mem, code, (size_t)n);
     memcpy((uint8_t *)mem + n, &hlt, 1);
+    x86_invalidate(base, 64);
     cpu->eip = base;
     cpu->stop = X86_RUN_OK;
     x86_run(cpu);

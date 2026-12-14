@@ -32,12 +32,15 @@ static struct x86cpu *new_cpu(void *mem, uint32_t code, uint32_t stack)
     cpu->r[X86_ESP] = stack;
     cpu->r[X86_EBP] = stack;
     memset(mem, 0x90, 0x10000);
+    /* The decoded-block cache is process-wide. Host writes are not guest stores. */
+    x86_invalidate((uint32_t)(uintptr_t)mem, 0x10000);
     return cpu;
 }
 
 static void put(void *mem, uint32_t base, uint32_t off, const uint8_t *b, int n)
 {
     memcpy((uint8_t *)mem + (off - base), b, (size_t)n);
+    x86_invalidate(off, (uint32_t)n);
 }
 
 int main(void)
@@ -182,6 +185,34 @@ int main(void)
         expect("zf2", (cpu->eflags & X86_ZF) != 0);
     }
 
+    /* The integer bench loop: imul/add/inc/cmp [esp]/jb. */
+    {
+        const uint8_t p7[] = {
+            0xB9, 0x01, 0x00, 0x00, 0x00,             /* mov ecx, 1 */
+            0xBA, 0x00, 0x00, 0x00, 0x00,             /* mov edx, 0 */
+            0x6A, 0x05,                               /* push 5 */
+            /* loop: */
+            0x69, 0xC9, 0x0D, 0x66, 0x19, 0x00,       /* imul ecx, ecx, 0x19660d */
+            0x81, 0xC1, 0x5F, 0xF3, 0x6E, 0x3C,       /* add ecx, 0x3c6ef35f */
+            0x42,                                     /* inc edx */
+            0x3B, 0x14, 0x24,                         /* cmp edx, [esp] */
+            0x72, 0xEE,                               /* jb loop (rel -18) */
+            0x58,                                     /* pop eax */
+            0x89, 0xC8,                               /* mov eax, ecx */
+            0xF4
+        };
+        unsigned x = 1, i;
+        cpu = new_cpu(mem, base, base + 0x8000);
+        put(mem, base, base, p7, (int)sizeof(p7));
+        x86_run(cpu);
+        for (i = 0; i < 5; i++)
+            x = x * 0x19660du + 0x3c6ef35fu;
+        expect("lcg", cpu->r[X86_ECX] == x);
+        expect("lcg-edx", cpu->r[X86_EDX] == 5);
+        expect("lcg-stop", cpu->stop == X86_RUN_FAULT);
+    }
+
+    printf("cache %u bytes\n", x86_cache_bytes());
     printf(fails ? "%d failed\n" : "host tests ok\n", fails);
     return fails ? 1 : 0;
 }

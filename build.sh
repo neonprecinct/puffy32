@@ -19,13 +19,19 @@ CC32=$BIN/i686-w64-mingw32-clang
 I386_FLAGS="-march=i686 -msse2 -mfpmath=sse -O2"
 I386_NOSSE="-march=i686 -mno-sse -mno-sse2 -mfpmath=387 -O2"
 
+# Integer files stay off the host SSE unit so a guest MXCSR can stay
+# installed across a run of SSE ops. sse.c is the only file that uses it.
+"$CC64" -O2 -Wall -Wextra -mgeneral-regs-only -c -o "$ROOT/wow64x86.o" "$ROOT/src/wow64x86.c"
+"$CC64" -O2 -Wall -Wextra -mgeneral-regs-only -c -o "$ROOT/x86_interp.o" "$ROOT/src/x86_interp.c"
+"$CC64" -O2 -Wall -Wextra -mgeneral-regs-only -c -o "$ROOT/x86_fast.o" "$ROOT/src/x86_fast.c"
+"$CC64" -O2 -Wall -Wextra -msse2 -c -o "$ROOT/sse.o" "$ROOT/src/sse.c"
 "$CC64" -O2 -Wall -Wextra -shared -nostartfiles \
     -Wl,--image-base,0x6f000000 \
     -Wl,--nxcompat \
     -Wl,--disable-dynamicbase \
     -Wl,-entry,DllMainCRTStartup \
     -o "$ROOT/wow64x86.dll" \
-    "$ROOT/src/wow64x86.c" "$ROOT/src/x86_interp.c" "$ROOT/src/sse.c" \
+    "$ROOT/wow64x86.o" "$ROOT/x86_interp.o" "$ROOT/x86_fast.o" "$ROOT/sse.o" \
     -lntdll
 
 # lld's mingw driver has no --disable-large-address-aware. Clear the PE bit
@@ -60,6 +66,10 @@ PY
     -o "$ROOT/tests/sse_bench.exe" "$ROOT/tests/sse_bench.c" -lkernel32
 "$CC32" $I386_FLAGS -nostartfiles -Wl,-entry,_mainCRTStartup -mconsole \
     -o "$ROOT/tests/sha256_bench.exe" "$ROOT/tests/sha256_bench.c" -lkernel32
+"$CC32" $I386_NOSSE -nostartfiles -Wl,-entry,_mainCRTStartup -mconsole \
+    -o "$ROOT/tests/branch_bench.exe" "$ROOT/tests/branch_bench.c" -lkernel32
+"$CC32" $I386_FLAGS -nostartfiles -Wl,-entry,_mainCRTStartup -mconsole \
+    -o "$ROOT/tests/lz_bench.exe" "$ROOT/tests/lz_bench.c" -lkernel32
 "$CC32" $I386_FLAGS -nostartfiles -Wl,-entry,_mainCRTStartup -mwindows \
     -o "$ROOT/tests/msgbox.exe" "$ROOT/tests/msgbox.c" -lkernel32 -luser32
 

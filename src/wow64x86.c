@@ -14,6 +14,7 @@
 #include <winternl.h>
 
 #include "x86.h"
+#include "x86_internal.h"
 
 /* Wine's set_thread_wow64_context rejects any other size. */
 typedef char wow64_context_size_ok[(sizeof(WOW64_CONTEXT) == 0x2cc) ? 1 : -1];
@@ -141,6 +142,7 @@ static void refresh_fs(struct x86cpu *cpu)
 
 static void save_cpu(struct x86cpu *cpu, WOW64_CONTEXT *ctx)
 {
+    x86_flags_commit(cpu);
     ctx->ContextFlags = WOW64_CONTEXT_ALL;
     ctx->Eax = cpu->r[X86_EAX];
     ctx->Ecx = cpu->r[X86_ECX];
@@ -176,6 +178,7 @@ static void load_cpu(struct x86cpu *cpu, WOW64_CONTEXT *ctx)
     cpu->r[X86_EDI] = ctx->Edi;
     cpu->eip = ctx->Eip;
     cpu->eflags = ctx->EFlags | 2u;
+    cpu->flag_pend = 0;
     cpu->seg[X86_ES] = ctx->SegEs;
     cpu->seg[X86_CS] = ctx->SegCs;
     cpu->seg[X86_SS] = ctx->SegSs;
@@ -237,6 +240,7 @@ static int service(struct x86cpu *cpu, int kind)
         cpu->r[X86_ECX] = ctx->Ecx;
         cpu->r[X86_EDX] = ctx->Edx;
         cpu->eflags = ctx->EFlags | 2u;
+        cpu->flag_pend = 0;
         cpu->seg[X86_FS] = ctx->SegFs;
         cpu->seg[X86_ES] = ctx->SegEs;
         cpu->seg[X86_DS] = ctx->SegDs;
@@ -415,14 +419,24 @@ __declspec(dllexport) void WINAPI BTCpuUpdateProcessorInformation(SYSTEM_CPU_INF
     info->ProcessorFeatureBits = (1u << 0) | (1u << 8) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26);
 }
 
+static void invalidate_ptr(const void *addr, SIZE_T size)
+{
+    uintptr_t p = (uintptr_t)addr;
+    if (!addr || p > 0xffffffffu) {
+        x86_invalidate(0, 0);
+        return;
+    }
+    x86_invalidate((uint32_t)p, size ? (uint32_t)size : 1u);
+}
+
 __declspec(dllexport) void WINAPI BTCpuFlushInstructionCache2(const void *addr, SIZE_T size)
 {
-    (void)addr; (void)size;
+    invalidate_ptr(addr, size);
 }
 
 __declspec(dllexport) void WINAPI BTCpuFlushInstructionCacheHeavy(const void *addr, SIZE_T size)
 {
-    (void)addr; (void)size;
+    invalidate_ptr(addr, size);
 }
 
 __declspec(dllexport) NTSTATUS WINAPI BTCpuNotifyMapViewOfSection(void *a, void *b, void *c, SIZE_T d, ULONG e, ULONG f)
@@ -438,17 +452,19 @@ __declspec(dllexport) void WINAPI BTCpuNotifyMemoryAlloc(void *a, SIZE_T b, ULON
 
 __declspec(dllexport) void WINAPI BTCpuNotifyMemoryDirty(void *a, SIZE_T b)
 {
-    (void)a; (void)b;
+    invalidate_ptr(a, b);
 }
 
 __declspec(dllexport) void WINAPI BTCpuNotifyMemoryFree(void *a, SIZE_T b, ULONG c, BOOL d, NTSTATUS e)
 {
-    (void)a; (void)b; (void)c; (void)d; (void)e;
+    (void)c; (void)d; (void)e;
+    invalidate_ptr(a, b);
 }
 
 __declspec(dllexport) void WINAPI BTCpuNotifyMemoryProtect(void *a, SIZE_T b, ULONG c, BOOL d, NTSTATUS e)
 {
-    (void)a; (void)b; (void)c; (void)d; (void)e;
+    (void)c; (void)d; (void)e;
+    invalidate_ptr(a, b);
 }
 
 __declspec(dllexport) void WINAPI BTCpuNotifyProcessExecuteFlagsChange(ULONG flags)
@@ -463,7 +479,8 @@ __declspec(dllexport) void WINAPI BTCpuNotifyReadFile(HANDLE h, void *a, SIZE_T 
 
 __declspec(dllexport) void WINAPI BTCpuNotifyUnmapViewOfSection(void *a, BOOL b, NTSTATUS c)
 {
-    (void)a; (void)b; (void)c;
+    (void)b; (void)c;
+    invalidate_ptr(a, 0);
 }
 
 __declspec(dllexport) void WINAPI BTCpuProcessTerm(HANDLE p, BOOL b, NTSTATUS s)
