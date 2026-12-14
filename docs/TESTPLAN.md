@@ -1,0 +1,72 @@
+# Test plan
+
+Linux x86_64 stands in for OpenBSD. The backend never enters 32-bit
+hardware mode, so a Linux host with a 32-bit code segment does not make
+the test weaker. Nothing here was run on OpenBSD.
+
+## Build
+
+1. Unpack llvm-mingw (a UCRT Linux tarball from the llvm-mingw releases).
+2. `LLVM_MINGW=/path/to/llvm-mingw ./build.sh`
+3. Build upstream Wine 11.23 with `--enable-archs=i386,x86_64` and
+   `i386_CFLAGS` including `-march=i686 -mno-sse -mno-sse2 -mfpmath=387`.
+   The i386 PE DLLs must not contain SSE. This interpreter reports no SSE
+   in CPUID and stops on an SSE opcode.
+
+## Host checks, before Wine
+
+```
+cc -O2 -Wall -Wextra -Werror -o /tmp/host_test tests/host_test.c src/x86_interp.c
+/tmp/host_test
+```
+
+Covers add/cmp/jcc, call/ret, memory operands, shifts, `rep movsb`,
+`fs:` loads, and `lock cmpxchg`.
+
+## Wine
+
+```
+export PATH=/path/to/wine/bin:$PATH
+export WINEPREFIX=$HOME/wine-wow64x86
+export WINEDEBUG=-all
+cp wow64x86.dll "$WINEPREFIX/drive_c/windows/system32/"
+wine reg add 'HKLM\Software\Microsoft\Wow64\x86' /ve /d wow64x86.dll /f
+wine tests/hello.exe
+```
+
+Wine ignores a non-builtin DLL that only sits in `lib/wine/x86_64-windows`
+(`found in WINEDLLPATH but not a builtin, ignoring`). The copy that runs
+is the one in the prefix's `drive_c/windows/system32`.
+
+Pass:
+
+- `tests/hello.exe` prints `hello from i386` and exits 0.
+- `tests/bench.exe` prints the same `bench <hex>` value as under
+  `wow64cpu.dll`.
+- DLL load address is below 4GB (`0x6f000000` unless that base is taken).
+- `llvm-readobj --file-headers` shows `ImageBase: 0x6F000000` and file
+  characteristics without `IMAGE_FILE_LARGE_ADDRESS_AWARE` (`0x0020`).
+
+Fail / expected stop:
+
+- `tests/sse_probe.c` (one `addps`) stops the process. DbgPrint reports
+  `unimpl`. `xorps` is implemented and is not this probe. Build it without
+  `-mno-sse`.
+- `tests/msgbox.exe` reaches Wine's dialog template parser and then fails
+  in the same way as `wow64cpu` when Wine was built `--without-x`
+  (`nodrv_CreateWindow`, graphics driver missing). A real window needs a
+  Wine build with a working display driver. That configuration was not
+  tested.
+
+Switch back to hardware WoW64 with:
+
+```
+wine reg add 'HKLM\Software\Microsoft\Wow64\x86' /ve /d wow64cpu.dll /f
+```
+
+## OpenBSD
+
+Not run. After the port patch and an i386-enabled Wine build, the same
+prefix steps apply with `WINEPREFIX=$HOME/.wine-steam`. Confirm a 64-bit
+program still runs before and after the registry value is set, and that
+a 32-bit hello does not print `No LDT support on this platform`.
